@@ -61,38 +61,68 @@ export function NoFragmentCyclesRule(
   return {
     OperationDefinition: () => false,
     FragmentDefinition(node) {
-      detectCycleRecursive(node);
+      detectCycleIterative(node);
       return false;
     },
   };
 
-  // This does a straight-forward DFS to find cycles.
-  // It does not terminate when a cycle was found but continues to explore
-  // the graph to find all possible cycles.
-  function detectCycleRecursive(fragment: FragmentDefinitionNode): void {
-    if (visitedFrags.has(fragment.name.value)) {
+  // Iterative DFS that mirrors the original recursive walk: it keeps the
+  // current spread path explicitly so documents with very deep fragment chains
+  // do not depend on the JavaScript call stack. It does not terminate when a
+  // cycle is found but continues to explore the graph for all possible cycles.
+  function detectCycleIterative(root: FragmentDefinitionNode): void {
+    if (visitedFrags.has(root.name.value)) {
       return;
     }
 
-    const fragmentName = fragment.name.value;
-    visitedFrags.add(fragmentName);
-
-    const spreadNodes = context.getFragmentSpreads(fragment.selectionSet);
-    if (spreadNodes.length === 0) {
-      return;
+    interface Frame {
+      fragment: FragmentDefinitionNode;
+      spreadNodes: ReadonlyArray<FragmentSpreadNode>;
+      nextSpread: number;
     }
 
-    spreadPathIndexByName[fragmentName] = spreadPath.length;
+    const stack: Array<Frame> = [];
 
-    for (const spreadNode of spreadNodes) {
+    const enterFragment = (fragment: FragmentDefinitionNode): void => {
+      visitedFrags.add(fragment.name.value);
+      spreadPathIndexByName[fragment.name.value] = spreadPath.length;
+      stack.push({
+        fragment,
+        spreadNodes: context.getFragmentSpreads(fragment.selectionSet),
+        nextSpread: 0,
+      });
+    };
+
+    const leaveFragment = (fragment: FragmentDefinitionNode): void => {
+      spreadPathIndexByName[fragment.name.value] = undefined;
+      stack.pop();
+    };
+
+    enterFragment(root);
+
+    while (stack.length !== 0) {
+      const frame = stack[stack.length - 1];
+
+      if (frame.nextSpread >= frame.spreadNodes.length) {
+        leaveFragment(frame.fragment);
+        if (stack.length !== 0) {
+          spreadPath.pop();
+        }
+        continue;
+      }
+
+      const spreadNode = frame.spreadNodes[frame.nextSpread];
+      frame.nextSpread += 1;
       const spreadName = spreadNode.name.value;
       const cycleIndex = spreadPathIndexByName[spreadName];
 
       spreadPath.push(spreadNode);
       if (cycleIndex === undefined) {
         const spreadFragment = context.getFragment(spreadName);
-        if (spreadFragment) {
-          detectCycleRecursive(spreadFragment);
+        if (spreadFragment && !visitedFrags.has(spreadName)) {
+          enterFragment(spreadFragment);
+        } else {
+          spreadPath.pop();
         }
       } else {
         const cyclePath = spreadPath.slice(cycleIndex);
@@ -108,10 +138,8 @@ export function NoFragmentCyclesRule(
             { nodes: cyclePath },
           ),
         );
+        spreadPath.pop();
       }
-      spreadPath.pop();
     }
-
-    spreadPathIndexByName[fragmentName] = undefined;
   }
 }

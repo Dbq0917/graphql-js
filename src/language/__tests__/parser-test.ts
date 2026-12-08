@@ -15,6 +15,7 @@ import { inspect } from '../../jsutils/inspect.ts';
 import type {
   FragmentDefinitionNode,
   OperationDefinitionNode,
+  SelectionNode,
 } from '../ast.ts';
 import { Kind } from '../kinds.ts';
 import { Lexer } from '../lexer.ts';
@@ -1395,5 +1396,71 @@ describe('Parser', () => {
         loc: { start: 13, end: 29 },
       });
     });
+  });
+});
+
+describe('Parser: deeply nested selection sets', () => {
+  function nestedFields(depth: number): string {
+    let body = 'leaf';
+    for (let level = 0; level < depth; level++) {
+      body = `a { ${body} }`;
+    }
+    return `{ ${body} }`;
+  }
+
+  function nestedInlineFragments(depth: number): string {
+    let body = 'leaf';
+    for (let level = 0; level < depth; level++) {
+      body = `... on Query { ${body} }`;
+    }
+    return `{ ${body} }`;
+  }
+
+  function selectionDepth(document: ReturnType<typeof parse>): number {
+    const operation = document.definitions[0] as OperationDefinitionNode;
+    let selectionSet = operation.selectionSet;
+    let depth = 0;
+    while (selectionSet !== undefined) {
+      const selection: SelectionNode = selectionSet.selections[0];
+      if (
+        selection.kind === Kind.FRAGMENT_SPREAD ||
+        selection.selectionSet === undefined
+      ) {
+        break;
+      }
+      selectionSet = selection.selectionSet;
+      depth += 1;
+    }
+    return depth;
+  }
+
+  it('parses thousands of nested fields without overflowing the stack', () => {
+    const document = parse(nestedFields(8000));
+    expect(selectionDepth(document)).to.equal(8000);
+  });
+
+  it('parses thousands of nested inline fragments without overflowing', () => {
+    const document = parse(nestedInlineFragments(8000));
+    expect(selectionDepth(document)).to.equal(8000);
+  });
+
+  it('keeps locations on deeply nested nodes', () => {
+    const document = parse(nestedFields(2000));
+    const operation = document.definitions[0];
+    if (operation.kind !== Kind.OPERATION_DEFINITION) {
+      throw new Error('Expected an operation definition');
+    }
+    expect(operation.selectionSet.loc).to.not.equal(undefined);
+    const field = operation.selectionSet.selections[0];
+    if (field.kind !== Kind.FIELD || field.selectionSet === undefined) {
+      throw new Error('Expected a field with a selection set');
+    }
+    expect(field.selectionSet.loc).to.not.equal(undefined);
+  });
+
+  it('parses deeply nested fields with locations disabled', () => {
+    const document = parse(nestedFields(8000), { noLocation: true });
+    expect(selectionDepth(document)).to.equal(8000);
+    expect(document.loc).to.equal(undefined);
   });
 });

@@ -17,7 +17,10 @@ import { TypeInfo, visitWithTypeInfo } from '../utilities/TypeInfo.ts';
 import { shouldTrace, validateChannel } from '../diagnostics.ts';
 
 import { specifiedRules, specifiedSDLRules } from './specifiedRules.ts';
-import { validationAbortedError } from './validationAbortedError.ts';
+import {
+  createValidationLimitError,
+  isValidationAbortedError,
+} from './validationAbortedError.ts';
 import type { SDLValidationRule, ValidationRule } from './ValidationContext.ts';
 import {
   SDLValidationContext,
@@ -59,10 +62,6 @@ export interface SDLValidationOptions {
 const QueryDocumentKeysToValidate = mapValue(
   QueryDocumentKeys,
   (keys: ReadonlyArray<string>) => keys.filter((key) => key !== 'description'),
-);
-
-const tooManyValidationErrorsError = new GraphQLError(
-  'Too many validation errors, error limit reached. Validation aborted.',
 );
 
 /**
@@ -170,7 +169,9 @@ function validateImpl(
     typeInfo,
     (error) => {
       if (errors.length >= maxErrors) {
-        throw tooManyValidationErrorsError;
+        throw createValidationLimitError(
+          'Too many validation errors, error limit reached. Validation aborted.',
+        );
       }
       errors.push(error);
     },
@@ -189,10 +190,22 @@ function validateImpl(
       QueryDocumentKeysToValidate,
     );
   } catch (e: unknown) {
-    if (e === tooManyValidationErrorsError || e === validationAbortedError) {
-      errors.push(e as GraphQLError);
+    // A rule can abort on purpose (budget exhaustion or the error limit) by
+    // throwing a marked abort error. Any other failure inside a rule is also
+    // captured and reported instead of escaping, so callers always receive the
+    // errors array rather than an uncaught exception.
+    if (isValidationAbortedError(e)) {
+      if (!errors.includes(e)) {
+        errors.push(e);
+      }
+    } else if (e instanceof GraphQLError) {
+      errors.push(e);
     } else {
-      throw e;
+      errors.push(
+        new GraphQLError('Validation aborted due to an internal error.', {
+          cause: e,
+        }),
+      );
     }
   }
   return errors;
@@ -216,7 +229,25 @@ export function validateSDL(
   );
 
   const visitors = rules.map((rule) => rule(context));
-  visit(documentAST, visitInParallel(visitors));
+  try {
+    visit(documentAST, visitInParallel(visitors));
+  } catch (e: unknown) {
+    // Mirror query validation: a rule failure is reported in the errors array
+    // instead of escaping, so SDL callers always receive a result array.
+    if (isValidationAbortedError(e)) {
+      if (!errors.includes(e)) {
+        errors.push(e);
+      }
+    } else if (e instanceof GraphQLError) {
+      errors.push(e);
+    } else {
+      errors.push(
+        new GraphQLError('Validation aborted due to an internal error.', {
+          cause: e,
+        }),
+      );
+    }
+  }
   return errors;
 }
 

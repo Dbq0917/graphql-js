@@ -15,6 +15,7 @@ import type {
   VariableDefinitionNode,
   VariableNode,
 } from '../language/ast.ts';
+import { isNode, QueryDocumentKeys } from '../language/ast.ts';
 import { Kind } from '../language/kinds.ts';
 import type { ASTVisitor } from '../language/visitor.ts';
 import { visit } from '../language/visitor.ts';
@@ -33,9 +34,16 @@ import type { GraphQLSchema } from '../type/schema.ts';
 import type { FragmentSignature } from '../utilities/TypeInfo.ts';
 import { TypeInfo, visitWithTypeInfo } from '../utilities/TypeInfo.ts';
 
-import { validationAbortedError } from './validationAbortedError.ts';
+import { createValidationAbortedError } from './validationAbortedError.ts';
 
 type NodeWithSelectionSet = OperationDefinitionNode | FragmentDefinitionNode;
+
+// Fragment collection work is linear in the number of fragment spreads, so the
+// allowance scales with the document size. The floor preserves protection for
+// small documents and the cap bounds the budget for deliberately huge ones.
+const FRAGMENT_WORK_PER_NODE = 8;
+const MIN_FRAGMENT_WORK_BUDGET = 50_000;
+const MAX_FRAGMENT_WORK_BUDGET = 5_000_000;
 /** @internal */
 export interface VariableUsage {
   readonly node: VariableNode;
@@ -54,7 +62,7 @@ export interface VariableUsage {
  * @internal
  */
 export class ASTValidationContext {
-  private _remainingFragmentWork = 50_000;
+  private _remainingFragmentWork: number;
   private _ast: DocumentNode;
   private _onError: (error: GraphQLError) => void;
   private _fragments: ObjMap<FragmentDefinitionNode> | undefined;
@@ -66,6 +74,7 @@ export class ASTValidationContext {
 
   constructor(ast: DocumentNode, onError: (error: GraphQLError) => void) {
     this._ast = ast;
+    this._remainingFragmentWork = computeFragmentWorkBudget(ast);
     this._fragments = undefined;
     this._fragmentSpreads = new Map();
     this._recursivelyReferencedFragments = new SetMap();
@@ -162,11 +171,35 @@ export class ASTValidationContext {
   /** @internal */
   spendFragmentWork(cost: number): void {
     this._remainingFragmentWork -= cost;
-    /* node:coverage ignore next 3 */
     if (this._remainingFragmentWork < 0) {
-      throw validationAbortedError;
+      throw createValidationAbortedError();
     }
   }
+}
+
+// Count AST nodes without recursing, then derive an allowance proportional to
+// the document size. Linear fragment traversal on large valid documents fits
+// within the budget, while pathological spread fan-out still exhausts it.
+function computeFragmentWorkBudget(ast: DocumentNode): number {
+  let nodeCount = 0;
+  const stack: Array<unknown> = [ast];
+  while (stack.length !== 0) {
+    const value = stack.pop();
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        stack.push(item);
+      }
+    } else if (isNode(value)) {
+      nodeCount += 1;
+      for (const key of QueryDocumentKeys[value.kind]) {
+        stack.push((value as unknown as { [key: string]: unknown })[key]);
+      }
+    }
+  }
+  return Math.min(
+    MAX_FRAGMENT_WORK_BUDGET,
+    Math.max(MIN_FRAGMENT_WORK_BUDGET, nodeCount * FRAGMENT_WORK_PER_NODE),
+  );
 }
 
 /** @internal */

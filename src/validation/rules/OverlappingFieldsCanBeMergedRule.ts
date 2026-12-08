@@ -8,6 +8,7 @@ import { GraphQLError } from '../../error/GraphQLError.ts';
 import type {
   ArgumentNode,
   DirectiveNode,
+  DocumentNode,
   FieldNode,
   FragmentArgumentNode,
   FragmentDefinitionNode,
@@ -15,7 +16,7 @@ import type {
   SelectionSetNode,
   ValueNode,
 } from '../../language/ast.ts';
-import { isNode } from '../../language/ast.ts';
+import { isNode, QueryDocumentKeys } from '../../language/ast.ts';
 import { Kind } from '../../language/kinds.ts';
 import { print } from '../../language/printer.ts';
 import type { ASTVisitor } from '../../language/visitor.ts';
@@ -37,7 +38,7 @@ import {
 import { typeFromAST } from '../../utilities/typeFromAST.ts';
 import type { FragmentSignature } from '../../utilities/TypeInfo.ts';
 
-import { validationAbortedError } from '../validationAbortedError.ts';
+import { createValidationAbortedError } from '../validationAbortedError.ts';
 import type { ValidationContext } from '../ValidationContext.ts';
 
 /* eslint-disable max-params */
@@ -51,7 +52,18 @@ const MAX_FRAGMENT_ARGUMENT_SIZE = 256;
 
 // Meter work that can grow through repeated comparisons and fragment scopes.
 // Collecting a selection set's fields is shared across scopes and is not charged.
-const MAX_COMPLEXITY_BUDGET = 500_000;
+//
+// A well-formed document performs roughly one unit of charged work per AST
+// node, so the budget scales with the document size and large but linear
+// documents are never falsely aborted. Pathological documents perform a
+// super-linear amount of comparison work and exhaust the per-node allowance,
+// which keeps genuine exponential-expansion attacks bounded. The generous
+// constant absorbs constant-factor overhead and nested structural bookkeeping.
+const COMPLEXITY_BUDGET_PER_NODE = 4;
+// Keep a floor so small documents retain the original protective ceiling and
+// a cap so deliberately huge documents cannot request an unbounded budget.
+const MIN_COMPLEXITY_BUDGET = 500_000;
+const MAX_COMPLEXITY_BUDGET = 50_000_000;
 
 /**
  * Overlapping fields can be merged
@@ -99,6 +111,9 @@ const MAX_COMPLEXITY_BUDGET = 500_000;
 export function OverlappingFieldsCanBeMergedRule(
   validationContext: ValidationContext,
 ): ASTVisitor {
+  const complexityBudget = computeComplexityBudget(
+    validationContext.getDocument(),
+  );
   const ruleContext: RuleContext = {
     // A memoization for when fields and a fragment or two fragments are compared
     // "between" each other for conflicts. Comparisons may be made many times,
@@ -112,7 +127,8 @@ export function OverlappingFieldsCanBeMergedRule(
     valueInfoByNode: new Map(),
     fragmentSpreadInfoByNode: new Map(),
     fragmentSpreadInfoByKey: new Map(),
-    remainingComplexityBudget: MAX_COMPLEXITY_BUDGET,
+    remainingComplexityBudget: complexityBudget,
+    abortNode: undefined,
   };
   let fragmentScope: VariableScope | undefined;
 
@@ -140,6 +156,7 @@ export function OverlappingFieldsCanBeMergedRule(
       ) {
         return;
       }
+      ruleContext.abortNode = selectionSet;
       const conflicts = findConflictsWithinSelectionSet(
         validationContext,
         ruleContext,
@@ -250,6 +267,8 @@ interface RuleContext {
   fragmentSpreadInfoByNode: Map<FragmentSpreadNode, FragmentSpreadInfo>;
   fragmentSpreadInfoByKey: Map<string, FragmentSpreadInfo>;
   remainingComplexityBudget: number;
+  // The selection set currently being checked; gives any abort a concrete node.
+  abortNode: Maybe<SelectionSetNode>;
 }
 
 /**
@@ -1504,10 +1523,35 @@ function maybeAbbreviate(text: string): string {
 
 function spendComplexityBudget(ruleContext: RuleContext, cost: number): void {
   ruleContext.remainingComplexityBudget -= cost;
-  /* node:coverage ignore next 3 */
   if (ruleContext.remainingComplexityBudget < 0) {
-    throw validationAbortedError;
+    throw createValidationAbortedError(ruleContext.abortNode ?? undefined);
   }
+}
+
+// Compute a budget proportional to the document so linear work on large,
+// valid documents always fits, while super-linear comparison work still
+// exhausts the per-node allowance.
+function computeComplexityBudget(document: DocumentNode): number {
+  let nodeCount = 0;
+  const stack: Array<unknown> = [document];
+  while (stack.length !== 0) {
+    const value = stack.pop();
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        stack.push(item);
+      }
+    } else if (isNode(value)) {
+      nodeCount += 1;
+      for (const key of QueryDocumentKeys[value.kind]) {
+        stack.push((value as unknown as { [key: string]: unknown })[key]);
+      }
+    }
+  }
+  const scaledBudget = nodeCount * COMPLEXITY_BUDGET_PER_NODE;
+  return Math.min(
+    MAX_COMPLEXITY_BUDGET,
+    Math.max(MIN_COMPLEXITY_BUDGET, scaledBudget),
+  );
 }
 
 /**

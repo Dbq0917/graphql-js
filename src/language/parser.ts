@@ -541,7 +541,7 @@ export class Parser {
         name: undefined,
         variableDefinitions: undefined,
         directives: undefined,
-        selectionSet: this.parseSelectionSet(),
+        selectionSet: this.parseSelectionSetIterative(),
       });
     }
     const description = this.parseDescription();
@@ -557,7 +557,7 @@ export class Parser {
       name,
       variableDefinitions: this.parseVariableDefinitions(),
       directives: this.parseDirectives(false),
-      selectionSet: this.parseSelectionSet(),
+      selectionSet: this.parseSelectionSetIterative(),
     });
   }
 
@@ -652,6 +652,156 @@ export class Parser {
   }
 
   /**
+   * Parses a selection set without recursing through nested selection sets on
+   * the call stack.
+   *
+   * `parseSelectionSet` is mutually recursive with field and inline-fragment
+   * parsing, so a document that nests selections thousands of levels deep
+   * exhausts the JavaScript call stack before a single AST node is returned.
+   * This variant keeps the same grammar and produced nodes, but drives the
+   * nesting through an explicit work stack, making parser stack depth
+   * independent of document nesting depth.
+   *
+   * @internal
+   */
+  parseSelectionSetIterative(): SelectionSetNode {
+    // Mutable working copies whose `selectionSet` may still be an unresolved
+    // frame while nested contents are being parsed.
+    type MutableFieldNode = Omit<FieldNode, 'selectionSet'> & {
+      selectionSet?: SelectionSetNode | SelectionSetFrame;
+    };
+    type MutableInlineFragmentNode = Omit<
+      InlineFragmentNode,
+      'selectionSet'
+    > & {
+      selectionSet: SelectionSetNode | SelectionSetFrame;
+    };
+    // A selection whose location must be finalized once its trailing tokens
+    // (including any nested selection set) have all been consumed.
+    interface MutableSelectionEntry {
+      startToken: Token;
+      headEndToken: Token;
+      node: SelectionNode;
+    }
+    interface SelectionSetFrame {
+      startToken: Token;
+      selections: Array<MutableSelectionEntry>;
+      // The field or inline fragment that owns this selection set, used only
+      // while the frame is still on the work stack.
+      owner:
+        | {
+            kind: Kind.FIELD;
+            node: MutableFieldNode;
+            startToken: Token;
+          }
+        | {
+            kind: Kind.INLINE_FRAGMENT;
+            node: MutableInlineFragmentNode;
+            startToken: Token;
+          }
+        | undefined;
+    }
+
+    const createFrame = (
+      braceToken: Token,
+      owner: SelectionSetFrame['owner'],
+    ): SelectionSetFrame => ({
+      startToken: braceToken,
+      selections: [] as Array<MutableSelectionEntry>,
+      owner,
+    });
+
+    const rootBrace = this._lexer.token;
+    const root = createFrame(rootBrace, undefined);
+    const stack: Array<SelectionSetFrame> = [root];
+    let result: SelectionSetNode | undefined;
+    this.expectToken(TokenKind.BRACE_L);
+
+    while (stack.length !== 0) {
+      const frame = stack[stack.length - 1];
+
+      if (this.expectOptionalToken(TokenKind.BRACE_R)) {
+        if (
+          frame.selections.length === 0 &&
+          this._options.allowEmptySelectionSets === false
+        ) {
+          throw syntaxError(
+            this._lexer.source,
+            this._lexer.lastToken.start,
+            `Expected ${getTokenKindDesc(TokenKind.NAME)}, found ${getTokenKindDesc(this._lexer.lastToken.kind)}.`,
+          );
+        }
+        // The just-consumed closing brace is the end token for every direct
+        // selection of this set that does not own a nested selection set.
+        // Owners of nested sets receive their locations separately once those
+        // child frames close.
+        const closingToken = this._lexer.lastToken;
+        const selections = frame.selections.map((entry) =>
+          this.finalizeSelectionEntry(entry, closingToken),
+        );
+        const finished = this.node<SelectionSetNode>(frame.startToken, {
+          kind: Kind.SELECTION_SET,
+          selections,
+        });
+        stack.pop();
+        if (frame.owner === undefined) {
+          result = finished;
+          continue;
+        }
+        // Hand the fully built node (including its real Location) back to the
+        // owner that has been waiting for this frame.
+        if (frame.owner?.kind === Kind.FIELD) {
+          frame.owner.node.selectionSet = finished;
+          this.attachLocation(
+            frame.owner.node as FieldNode,
+            frame.owner.startToken,
+            closingToken,
+          );
+        } else if (frame.owner?.kind === Kind.INLINE_FRAGMENT) {
+          frame.owner.node.selectionSet = finished;
+          this.attachLocation(
+            frame.owner.node as InlineFragmentNode,
+            frame.owner.startToken,
+            closingToken,
+          );
+        }
+        continue;
+      }
+
+      const entry = this.parseSelectionShallow();
+      frame.selections.push(entry);
+      const selection = entry.node;
+
+      if (selection.kind === Kind.FIELD) {
+        const braceToken = this._lexer.token;
+        if (this.expectOptionalToken(TokenKind.BRACE_L)) {
+          const field = selection as MutableFieldNode;
+          const child = createFrame(braceToken, {
+            kind: Kind.FIELD,
+            node: field,
+            startToken: entry.startToken,
+          });
+          field.selectionSet = child;
+          stack.push(child);
+        }
+      } else if (selection.kind === Kind.INLINE_FRAGMENT) {
+        const inlineFragment = selection as MutableInlineFragmentNode;
+        const inlineBrace = this._lexer.token;
+        const child = createFrame(inlineBrace, {
+          kind: Kind.INLINE_FRAGMENT,
+          node: inlineFragment,
+          startToken: entry.startToken,
+        });
+        inlineFragment.selectionSet = child;
+        stack.push(child);
+        this.expectToken(TokenKind.BRACE_L);
+      }
+    }
+
+    return result as SelectionSetNode;
+  }
+
+  /**
    * Selection :
    *   - Field
    *   - FragmentSpread
@@ -692,7 +842,7 @@ export class Parser {
       arguments: this.parseArguments(false),
       directives: this.parseDirectives(false),
       selectionSet: this.peek(TokenKind.BRACE_L)
-        ? this.parseSelectionSet()
+        ? this.parseSelectionSetIterative()
         : undefined,
     });
   }
@@ -790,7 +940,7 @@ export class Parser {
       kind: Kind.INLINE_FRAGMENT,
       typeCondition: hasTypeCondition ? this.parseNamedType() : undefined,
       directives: this.parseDirectives(false),
-      selectionSet: this.parseSelectionSet(),
+      selectionSet: this.parseSelectionSetIterative(),
     });
   }
 
@@ -814,7 +964,7 @@ export class Parser {
         variableDefinitions: this.parseVariableDefinitions(),
         typeCondition: (this.expectKeyword('on'), this.parseNamedType()),
         directives: this.parseDirectives(false),
-        selectionSet: this.parseSelectionSet(),
+        selectionSet: this.parseSelectionSetIterative(),
       });
     }
     return this.node<FragmentDefinitionNode>(start, {
@@ -823,7 +973,7 @@ export class Parser {
       name: this.parseFragmentName(),
       typeCondition: (this.expectKeyword('on'), this.parseNamedType()),
       directives: this.parseDirectives(false),
-      selectionSet: this.parseSelectionSet(),
+      selectionSet: this.parseSelectionSetIterative(),
     });
   }
 
@@ -2057,6 +2207,143 @@ export class Parser {
         );
       }
     }
+  }
+  // Builds the Location for a selection whose body is fully consumed. The node
+  // is mutated in place so its existing property order (selectionSet before
+  // loc) is preserved and the Location becomes its own instance.
+  private attachLocation<T extends SelectionNode>(
+    node: T,
+    startToken: Token,
+    endToken: Token,
+  ): T {
+    if (this._options.noLocation === true) {
+      return node;
+    }
+    (node as { loc?: Location }).loc = new Location(
+      startToken,
+      endToken,
+      this._lexer.source,
+    );
+    return node;
+  }
+
+  // Attaches the location for a direct selection when its frame closes.
+  // Selections that own a nested set are finalized through their child frame
+  // instead, so they are skipped here and arrive without a location.
+  private finalizeSelectionEntry(
+    entry: {
+      startToken: Token;
+      headEndToken: Token;
+      node: SelectionNode;
+    },
+    endToken: Token,
+  ): SelectionNode {
+    const { startToken, headEndToken, node } = entry;
+    if (node.kind === Kind.FIELD && node.selectionSet !== undefined) {
+      return node;
+    }
+    if (node.kind === Kind.INLINE_FRAGMENT) {
+      return node;
+    }
+    // A leaf selection ends with its own head token, not the frame's brace.
+    return this.attachLocation(node, startToken, headEndToken ?? endToken);
+  }
+
+  // Parses a single selection without descending into nested selection sets.
+  // For fields and inline fragments the opening brace (if any) is left for the
+  // iterative driver, which attaches the parsed child frame afterwards.
+  private parseSelectionShallow(): {
+    startToken: Token;
+    headEndToken: Token;
+    node: SelectionNode;
+  } {
+    if (!this.peek(TokenKind.SPREAD)) {
+      return this.parseFieldHead();
+    }
+
+    const start = this._lexer.token;
+    this.expectToken(TokenKind.SPREAD);
+
+    const hasTypeCondition = this.expectOptionalKeyword('on');
+    if (!hasTypeCondition && this.peek(TokenKind.NAME)) {
+      const name = this.parseFragmentName();
+      if (
+        this.peek(TokenKind.PAREN_L) &&
+        this._options.experimentalFragmentArguments
+      ) {
+        const node = this.node<FragmentSpreadNode>(start, {
+          kind: Kind.FRAGMENT_SPREAD,
+          name,
+          arguments: this.parseFragmentArguments(),
+          directives: this.parseDirectives(false),
+        });
+        return {
+          startToken: start,
+          headEndToken: this._lexer.lastToken,
+          node,
+        };
+      }
+      const node = this.node<FragmentSpreadNode>(start, {
+        kind: Kind.FRAGMENT_SPREAD,
+        name,
+        directives: this.parseDirectives(false),
+      });
+      return {
+        startToken: start,
+        headEndToken: this._lexer.lastToken,
+        node,
+      };
+    }
+
+    const inlineNode = {
+      kind: Kind.INLINE_FRAGMENT,
+      typeCondition: hasTypeCondition ? this.parseNamedType() : undefined,
+      directives: this.parseDirectives(false),
+      // Attached by the iterative driver after the body is parsed.
+      selectionSet: undefined as unknown as SelectionSetNode,
+    } as InlineFragmentNode;
+    return {
+      startToken: start,
+      headEndToken: this._lexer.lastToken,
+      node: inlineNode,
+    };
+  }
+
+  // Parses a field up to (but not including) its optional nested selection
+  // set. The returned node has no location yet: the iterative driver attaches
+  // it after the field (and any nested body) is fully consumed, which is the
+  // only point at which the correct end token is known.
+  private parseFieldHead(): {
+    startToken: Token;
+    headEndToken: Token;
+    node: FieldNode;
+  } {
+    const start = this._lexer.token;
+
+    const nameOrAlias = this.parseName();
+    let alias;
+    let name;
+    if (this.expectOptionalToken(TokenKind.COLON)) {
+      alias = nameOrAlias;
+      name = this.parseName();
+    } else {
+      name = nameOrAlias;
+    }
+
+    const node = {
+      kind: Kind.FIELD,
+      alias,
+      name,
+      arguments: this.parseArguments(false),
+      directives: this.parseDirectives(false),
+      // Retain the key even when absent so the property layout matches the
+      // recursive parser; the driver overwrites it for nested fields and
+      // leaves it undefined on leaf fields.
+      selectionSet: undefined,
+    } as FieldNode;
+    // Capture the end only after arguments and directives are parsed, so a
+    // leaf field's location spans its complete head.
+    return { startToken: start, headEndToken: this._lexer.lastToken, node };
   }
 }
 

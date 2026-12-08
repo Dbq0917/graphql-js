@@ -257,4 +257,17 @@ describe('Validate: No circular fragment spreads', () => {
       },
     ]);
   });
+
+  it('handles a very deep linear fragment chain without a stack overflow', () => {
+    const depth = 5000;
+    let document = '';
+    for (let index = 0; index < depth; index++) {
+      document +=
+        index === depth - 1
+          ? `fragment frag${index} on Dog { name }\n`
+          : `fragment frag${index} on Dog { ...frag${index + 1} }\n`;
+    }
+    document += '{ ...frag0 }';
+    expectValid(document);
+  });
 });
