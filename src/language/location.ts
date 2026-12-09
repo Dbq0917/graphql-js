@@ -1,7 +1,5 @@
 /** @category Source */
 
-import { AccumulatorMap } from '../jsutils/AccumulatorMap.ts';
-
 import type { Source } from './source.ts';
 
 // Match the last character of each line terminator, including CRLF.
@@ -30,54 +28,56 @@ export interface SourceLocation {
  * ```
  */
 export function getLocation(source: Source, position: number): SourceLocation {
-  const matches = source.body.matchAll(LineRegExp);
-  let match = matches.next().value;
-  let line = 1;
-  let lastLineStart = 0;
-  while (match !== undefined && match.index < position) {
-    lastLineStart = match.index + match[0].length;
-    line++;
-    match = matches.next().value;
+  const lineStarts = getLineStarts(source);
+  // Binary search for the greatest line start not after the position.
+  let low = 0;
+  let high = lineStarts.length;
+  while (high - low > 1) {
+    const mid = (low + high) >> 1;
+    if (lineStarts[mid] <= position) {
+      low = mid;
+    } else {
+      high = mid;
+    }
   }
-  return { line, column: position + 1 - lastLineStart };
+  return { line: low + 1, column: position + 1 - lineStarts[low] };
 }
 
 /** @internal */
 export function getLocations(
   locations: ReadonlyArray<{ source: Source; start: number }>,
 ): Array<SourceLocation> {
-  if (locations.length < 2) {
-    return locations.map(({ source, start }) => getLocation(source, start));
+  return locations.map(({ source, start }) => getLocation(source, start));
+}
+
+interface LineStartsCacheEntry {
+  /** The body the line starts were computed from, used to detect mutation. */
+  readonly body: string;
+  /** The offset of the first character of each line, starting with 0. */
+  readonly lineStarts: ReadonlyArray<number>;
+}
+
+const lineStartsCache = new WeakMap<Source, LineStartsCacheEntry>();
+
+/**
+ * Returns the offset of the first character of each line of the source body.
+ *
+ * The offsets are computed once per source body and cached, so that repeated
+ * location lookups against the same source share a single coordinate system
+ * and stay cheap regardless of how many errors are reported.
+ *
+ * @internal
+ */
+export function getLineStarts(source: Source): ReadonlyArray<number> {
+  const cached = lineStartsCache.get(source);
+  if (cached?.body === source.body) {
+    return cached.lineStarts;
   }
-  const bySource = new AccumulatorMap<
-    Source,
-    { position: number; index: number }
-  >();
-  locations.forEach(({ source, start }, index) => {
-    bySource.add(source, {
-      position: start,
-      index,
-    });
-  });
-  const result = new Array<SourceLocation>(locations.length);
-  for (const [source, positions] of bySource) {
-    const matches = source.body.matchAll(LineRegExp);
-    let match = matches.next().value;
-    let line = 1;
-    let lastLineStart = 0;
-    for (const { position, index } of positions.toSorted(
-      (a, b) => a.position - b.position,
-    )) {
-      while (match !== undefined && match.index < position) {
-        lastLineStart = match.index + match[0].length;
-        line++;
-        match = matches.next().value;
-      }
-      result[index] = {
-        line,
-        column: position + 1 - lastLineStart,
-      };
-    }
+  const body = source.body;
+  const lineStarts = [0];
+  for (const match of body.matchAll(LineRegExp)) {
+    lineStarts.push(match.index + match[0].length);
   }
-  return result;
+  lineStartsCache.set(source, { body, lineStarts });
+  return lineStarts;
 }

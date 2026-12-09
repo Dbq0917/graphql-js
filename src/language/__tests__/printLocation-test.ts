@@ -93,6 +93,54 @@ describe('printSourceLocation', () => {
     );
   });
 
+  it('elides middle chunks for locations deep in minified documents', () => {
+    const source = new Source(
+      'a'.repeat(80) +
+        'b'.repeat(80) +
+        'c'.repeat(80) +
+        'd'.repeat(80) +
+        'e'.repeat(80) +
+        'f'.repeat(80),
+    );
+    const result = printSourceLocation(source, { line: 1, column: 330 });
+
+    expect(result).to.equal(
+      [
+        'GraphQL request:1:330',
+        `1 | ${'a'.repeat(80)}`,
+        '  | ...',
+        `  | ${'d'.repeat(80)}`,
+        `  | ${'e'.repeat(80)}`,
+        `  | ${' '.repeat(9)}^`,
+        `  | ${'f'.repeat(80)}`,
+      ].join('\n'),
+    );
+  });
+
+  it('prints lines from sources with mixed line terminators', () => {
+    const source = new Source('first\r\nsecond\rthird\nfourth');
+
+    expect(printSourceLocation(source, { line: 2, column: 3 })).to.equal(
+      dedent`
+        GraphQL request:2:3
+        1 | first
+        2 | second
+          |   ^
+        3 | third
+      `,
+    );
+
+    expect(printSourceLocation(source, { line: 3, column: 1 })).to.equal(
+      dedent`
+        GraphQL request:3:1
+        2 | second
+        3 | third
+          | ^
+        4 | fourth
+      `,
+    );
+  });
+
   it('prints single digit line number with no padding', () => {
     const result = printSourceLocation(
       new Source('*', 'Test', { line: 9, column: 1 }),
