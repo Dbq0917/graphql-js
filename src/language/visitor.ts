@@ -329,7 +329,9 @@ export function visit(
     let result;
     let nodeIsArray = Array.isArray(node);
     if (!nodeIsArray) {
-      devAssert(isNode(node), `Invalid AST Node: ${inspect(node)}.`);
+      if (!isNode(node)) {
+        devAssert(false, `Invalid AST Node: ${inspect(node)}.`);
+      }
 
       const visitFn = isLeaving
         ? enterLeaveMap.get(node.kind)?.leave

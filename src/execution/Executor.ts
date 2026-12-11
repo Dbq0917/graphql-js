@@ -139,9 +139,10 @@ class CollectedErrors {
   private _errorPositions?: Set<Path | undefined>;
   private _lastLiveParent: Path | undefined;
   private _errors: Array<GraphQLError> = [];
+  private _orderedErrors: ReadonlyArray<GraphQLError> | undefined;
 
   get errors(): ReadonlyArray<GraphQLError> {
-    return this._errors;
+    return (this._orderedErrors ??= orderListErrors(this._errors));
   }
 
   add(error: GraphQLError, path: Path | undefined): void {
@@ -154,6 +155,7 @@ class CollectedErrors {
     }
     (this._errorPositions ??= new Set()).add(path);
     this._errors.push(error);
+    this._orderedErrors = undefined;
   }
 
   hasNulledPosition(startPath: Path | undefined): boolean {
@@ -171,6 +173,66 @@ class CollectedErrors {
     }
     return true;
   }
+}
+
+/**
+ * List items are completed concurrently, so their errors are recorded in
+ * settlement order. Order errors that differ by list index deterministically
+ * while preserving the existing order of unrelated fields.
+ */
+function orderListErrors(
+  errors: ReadonlyArray<GraphQLError>,
+): ReadonlyArray<GraphQLError> {
+  if (errors.length < 2) {
+    return errors;
+  }
+
+  let ordered = errors;
+  for (let i = 1; i < errors.length; ++i) {
+    if (compareListErrorPaths(errors[i - 1], errors[i]) > 0) {
+      ordered = [...errors].sort(compareListErrorPaths);
+      break;
+    }
+  }
+  return ordered;
+}
+
+function compareListErrorPaths(a: GraphQLError, b: GraphQLError): number {
+  const aPath = a.path;
+  const bPath = b.path;
+  if (aPath === undefined || bPath === undefined) {
+    return 0;
+  }
+
+  const length = Math.min(aPath.length, bPath.length);
+  const listRelated =
+    aPath.some((key) => typeof key === 'number') ||
+    bPath.some((key) => typeof key === 'number');
+  for (let i = 0; i < length; ++i) {
+    const aKey = aPath[i];
+    const bKey = bPath[i];
+    if (aKey === bKey) {
+      continue;
+    }
+    if (typeof aKey === 'number' && typeof bKey === 'number') {
+      return aKey - bKey;
+    }
+    if (listRelated && typeof aKey === 'string' && typeof bKey === 'string') {
+      return compareErrorLocations(a, b) || (aKey < bKey ? -1 : 1);
+    }
+    return 0;
+  }
+
+  return aPath.length - bPath.length;
+}
+
+function compareErrorLocations(a: GraphQLError, b: GraphQLError): number {
+  const aLocation = a.locations?.[0];
+  const bLocation = b.locations?.[0];
+  if (aLocation === undefined || bLocation === undefined) {
+    return 0;
+  }
+  return aLocation.line - bLocation.line || aLocation.column - bLocation.column;
 }
 
 /**

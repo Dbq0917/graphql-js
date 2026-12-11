@@ -742,6 +742,36 @@ describe('Execute: Handles list nullability', () => {
     });
   });
 
+  it('Orders errors by list index regardless of settlement order', async () => {
+    const first = promiseWithResolvers<string>();
+    const second = promiseWithResolvers<string>();
+    const resultPromise = execute({
+      schema: buildSchema('type Query { listField: [String] }'),
+      document: parse('{ listField }'),
+      rootValue: { listField: [first.promise, second.promise, 'ok'] },
+    });
+
+    second.reject(new Error('second'));
+    await resolveOnNextTick();
+    first.reject(new Error('first'));
+
+    expectJSON(await resultPromise).toDeepEqual({
+      data: { listField: [null, null, 'ok'] },
+      errors: [
+        {
+          message: 'first',
+          locations: [{ line: 1, column: 3 }],
+          path: ['listField', 0],
+        },
+        {
+          message: 'second',
+          locations: [{ line: 1, column: 3 }],
+          path: ['listField', 1],
+        },
+      ],
+    });
+  });
+
   it('Results in error', async () => {
     const listField = new Error('bad');
     const errors = [
